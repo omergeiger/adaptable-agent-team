@@ -7,11 +7,17 @@ session started by loop.py (its first prompt is the AgentTeam cycle prompt),
 picks up sub-agents as they start, and moves to the next cycle's session
 when one appears. Interactive sessions are ignored.
 
+Roles are not hard-coded: each sub-agent is labeled with the agent type
+Claude Code records for it (`loop-plugin:<role>` -> `<role>`). Squad roles
+get a fixed color in `squad` order from config.yaml; any other agent type
+(a built-in such as general-purpose, or a role outside the squad) is gray.
+
 Usage:
     python3 watch_cycle.py               # replay the cycle from its start, then follow live
     python3 watch_cycle.py --history 20  # replay only the last 20 events, then follow
     python3 watch_cycle.py --history 0   # only new events
     python3 watch_cycle.py --full        # longer lines
+    python3 watch_cycle.py --repo PATH   # watch the loop running in another checkout
 
 Stdlib only. Ctrl-C to quit.
 """
@@ -19,66 +25,161 @@ Stdlib only. Ctrl-C to quit.
 from __future__ import annotations  # `X | None` annotations on Python 3.9 (macOS system python3)
 
 import argparse
+import glob
 import json
-import sys
+import re
 import time
 from datetime import datetime
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).parent.resolve()
-SESSIONS_DIR = Path.home() / ".claude" / "projects" / str(REPO_ROOT).replace("/", "-")
+CLAUDE_PROJECTS = Path.home() / ".claude" / "projects"
+# The first line of src/resources/PROMPT.md; /adapt keeps it.
 CYCLE_MARKER = "AgentTeam - Cycle Prompt"
 POLL_SECONDS = 1.0
-OUTPUTS_DIR = REPO_ROOT / "auto-outputs"
+PLUGIN_PREFIX = "loop-plugin:"
+UNRESOLVED = "sub-agent"  # label until the sub-agent's .meta.json is readable
 
-# Fixed colors for the orchestrator and loop.log lines; sub-agent roles get the
-# next palette color on first sight, so any team /adapt generates is covered.
-COLORS = {
+# Set by configure(); module defaults watch the checkout this file sits in.
+REPO_ROOT = Path(__file__).parent.resolve()
+OUTPUTS_DIR = REPO_ROOT / "auto-outputs"
+SQUAD: list[str] = []
+
+FIXED_COLORS = {
     "orchestrator": "\033[1;37m",
     "loop": "\033[1;33m",
 }
-ROLE_PALETTE = ["\033[36m", "\033[35m", "\033[32m", "\033[34m", "\033[33m", "\033[31m", "\033[96m", "\033[95m", "\033[92m", "\033[94m"]
+# No yellow: it is the loop.log color.
+ROLE_PALETTE = ["\033[36m", "\033[35m", "\033[32m", "\033[34m", "\033[31m", "\033[96m", "\033[95m", "\033[92m", "\033[94m", "\033[91m"]
+OTHER_COLOR = "\033[90m"  # built-in agents, roles outside the squad, unresolved
 DIM = "\033[2m"
 RESET = "\033[0m"
 
 
-def is_cycle_session(path: Path) -> bool:
-    """True if the session's first user prompt is the loop's cycle prompt."""
+def configure(repo: Path) -> None:
+    """Point the watcher at a checkout: its loop.log and its squad."""
+    global REPO_ROOT, OUTPUTS_DIR, SQUAD
+    REPO_ROOT = repo.resolve()
+    OUTPUTS_DIR = REPO_ROOT / "auto-outputs"
+    SQUAD = load_squad(REPO_ROOT)
+
+
+def load_squad(repo: Path) -> list[str]:
+    """Squad role names in config.yaml order (stdlib only: no YAML parser).
+
+    Handles `squad: [a, b]` and a block list of `- name` items. Falls back to
+    the loop-plugin agent files, sorted, when config.yaml lists none.
+    """
+    squad: list[str] = []
     try:
-        with path.open(encoding="utf-8") as f:
+        lines = (repo / "config.yaml").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        lines = []
+    for i, line in enumerate(lines):
+        m = re.match(r"squad:\s*(.*)$", line)
+        if not m:
+            continue
+        rest = m.group(1).split("#", 1)[0].strip()
+        if rest.startswith("["):
+            squad = [x.strip().strip("'\"") for x in rest.strip("[]").split(",") if x.strip()]
+        else:
+            for item in lines[i + 1:]:
+                im = re.match(r"\s+-\s*([^#]+)", item)
+                if im:
+                    squad.append(im.group(1).strip().strip("'\""))
+                elif item.strip() and not item.lstrip().startswith("#"):
+                    break
+        break
+    if not squad:
+        squad = sorted(p.stem for p in (repo / "src" / "resources" / "loop-plugin" / "agents").glob("*.md"))
+    return squad
+
+
+def color_for(label: str) -> str:
+    if label in FIXED_COLORS:
+        return FIXED_COLORS[label]
+    if label in SQUAD:
+        return ROLE_PALETTE[SQUAD.index(label) % len(ROLE_PALETTE)]
+    return OTHER_COLOR
+
+
+def encode_path(path: Path) -> str:
+    """Claude Code's transcript folder name for a cwd: every non-alphanumeric is '-'."""
+    return re.sub(r"[^A-Za-z0-9]", "-", str(path))
+
+
+def sessions_dirs(repo: Path) -> list[Path]:
+    """Transcript folders for the checkout: the encoded name, plus `<encoded>.<hash>`
+    variants Claude Code uses for some paths. Not a bare prefix match:
+    `team` would also match `team-v2`."""
+    enc = encode_path(repo)
+    candidates = [CLAUDE_PROJECTS / enc] + sorted(CLAUDE_PROJECTS.glob(glob.escape(enc) + ".*"))
+    return [d for d in candidates if d.is_dir()]
+
+
+_cycle_verdicts: dict[Path, bool] = {}
+
+
+def is_cycle_session(path: Path) -> bool:
+    """True if the session's first user prompt is the loop's cycle prompt.
+
+    Reads bytes, so a poll that lands mid-character while the prompt is being
+    written cannot raise. A verdict is cached once the first user record is
+    seen: it never changes, and it saves re-reading the prompt every poll.
+    """
+    if path in _cycle_verdicts:
+        return _cycle_verdicts[path]
+    try:
+        with path.open("rb") as f:
             for _ in range(40):
                 line = f.readline()
-                if not line:
-                    return False
+                if not line.endswith(b"\n"):
+                    return False  # end of file or a line still being written: decide later
                 try:
-                    rec = json.loads(line)
+                    rec = json.loads(line.decode("utf-8", errors="replace"))
                 except json.JSONDecodeError:
                     continue
-                if rec.get("type") != "user":
+                if not isinstance(rec, dict) or rec.get("type") != "user":
                     continue
                 content = rec.get("message", {}).get("content")
                 if isinstance(content, list):
                     content = " ".join(c.get("text", "") for c in content if isinstance(c, dict))
-                return CYCLE_MARKER in str(content)[:500]
+                verdict = CYCLE_MARKER in str(content)[:500]
+                _cycle_verdicts[path] = verdict
+                return verdict
     except OSError:
         pass
     return False
 
 
-def latest_cycle_session() -> Path | None:
-    for path in sorted(SESSIONS_DIR.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:10]:
+def _mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:  # deleted between the glob and the stat
+        return 0.0
+
+
+def latest_cycle_session(dirs: list[Path]) -> Path | None:
+    sessions = [p for d in dirs for p in d.glob("*.jsonl")]
+    for path in sorted(sessions, key=_mtime, reverse=True)[:10]:
         if is_cycle_session(path):
             return path
     return None
 
 
 def role_for(sub_path: Path) -> str:
+    """The sub-agent's role from its .meta.json: `loop-plugin:<role>` -> `<role>`.
+
+    Built-in agent types (general-purpose, Explore, ...) keep their own name.
+    Returns UNRESOLVED while the meta file is missing or incomplete.
+    """
     meta = sub_path.with_name(sub_path.name.replace(".jsonl", ".meta.json"))
     try:
-        agent_type = json.loads(meta.read_text()).get("agentType", "")
-        return agent_type.split(":")[-1] or "sub-agent"
-    except (OSError, json.JSONDecodeError):
-        return "sub-agent"
+        agent_type = str(json.loads(meta.read_text(encoding="utf-8")).get("agentType", ""))
+    except (OSError, ValueError):  # ValueError covers JSON and Unicode decode errors
+        return UNRESOLVED
+    if agent_type.startswith(PLUGIN_PREFIX):
+        agent_type = agent_type[len(PLUGIN_PREFIX):]
+    return agent_type or UNRESOLVED
 
 
 def describe_tool(block: dict, width: int) -> str:
@@ -180,10 +281,7 @@ def collect(fol: "Follower", width: int) -> list[tuple[datetime, str, str]]:
 def emit(events: list[tuple[datetime, str, str]]) -> None:
     """Print events in time order, across the orchestrator and all sub-agents."""
     for when, label, line in sorted(events, key=lambda e: e[0]):
-        if label not in COLORS:
-            COLORS[label] = ROLE_PALETTE[(len(COLORS) - 2) % len(ROLE_PALETTE)]
-        color = COLORS[label]
-        print(f"{DIM}{when:%H:%M:%S}{RESET} {color}[{label}]{RESET} {line}", flush=True)
+        print(f"{DIM}{when:%H:%M:%S}{RESET} {color_for(label)}[{label}]{RESET} {line}", flush=True)
 
 
 def main() -> None:
@@ -193,17 +291,19 @@ def main() -> None:
         help="on attach, show only the last N events of the cycle so far (default: everything since the cycle started)",
     )
     p.add_argument("--full", action="store_true", help="show longer lines")
+    p.add_argument(
+        "--repo", type=Path, default=REPO_ROOT, metavar="PATH",
+        help="checkout the loop runs in (default: the one this file is in; set it when running from a git worktree)",
+    )
     args = p.parse_args()
     width = 400 if args.full else 140
-
-    if not SESSIONS_DIR.is_dir():
-        sys.exit(f"No transcripts directory: {SESSIONS_DIR}")
+    configure(args.repo)
 
     session = None
     waiting_shown = False
     followers: dict[Path, Follower] = {}
     loop_fol = loop_log_follower()
-    print(f"{DIM}Watching {SESSIONS_DIR} (Ctrl-C to quit){RESET}", flush=True)
+    print(f"{DIM}Watching {REPO_ROOT} (transcripts: {CLAUDE_PROJECTS / encode_path(REPO_ROOT)}*; Ctrl-C to quit){RESET}", flush=True)
 
     def sub_agents(sess: Path) -> list[Path]:
         return sorted((sess.parent / sess.stem / "subagents").glob("agent-*.jsonl"))
@@ -211,7 +311,7 @@ def main() -> None:
     try:
         while True:
             events: list[tuple[datetime, str, str]] = []
-            latest = latest_cycle_session()
+            latest = latest_cycle_session(sessions_dirs(REPO_ROOT))
             if latest and latest != session:
                 # New cycle: replay everything so far, merged in time order.
                 session = latest
@@ -227,11 +327,16 @@ def main() -> None:
                 emit(backlog)
                 print(f"{DIM}--- live ---{RESET}", flush=True)
 
+            if loop_fol is None:  # no loop.log yet (first run): look again
+                loop_fol = loop_log_follower()
             events += loop_log_events(loop_fol)
             if session:
                 for sub in sub_agents(session):
                     if sub not in followers:  # sub-agent started since the last poll
                         followers[sub] = Follower(sub, role_for(sub))
+                for fol in followers.values():
+                    if fol.label == UNRESOLVED:  # its .meta.json may land after the .jsonl
+                        fol.label = role_for(fol.path)
                 for fol in list(followers.values()):
                     events += collect(fol, width)
             if session or events:

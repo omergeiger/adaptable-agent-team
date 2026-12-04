@@ -108,6 +108,132 @@ class FormatRecordTest(unittest.TestCase):
         self.assertEqual(format_record({"type": "user", "message": {"content": "hi"}}, 140), [])
 
 
+class SessionsDirTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig = watch_cycle.CLAUDE_PROJECTS
+        watch_cycle.CLAUDE_PROJECTS = Path(self._tmp.name)
+
+    def tearDown(self):
+        watch_cycle.CLAUDE_PROJECTS = self._orig
+        self._tmp.cleanup()
+
+    def test_every_non_alphanumeric_becomes_dash(self):
+        self.assertEqual(watch_cycle.encode_path(Path("/Users/me/my_team.v2/a b")), "-Users-me-my-team-v2-a-b")
+
+    def test_exact_and_hash_suffixed_folders_but_not_prefix_siblings(self):
+        base = Path(self._tmp.name)
+        for name in ("-r-my-team", "-r-my-team.32f906fe93d006a7", "-r-my-team-adapt-test", "-r-my-teamX"):
+            (base / name).mkdir()
+        self.assertEqual([d.name for d in watch_cycle.sessions_dirs(Path("/r/my_team"))],
+                         ["-r-my-team", "-r-my-team.32f906fe93d006a7"])
+
+    def test_no_folder_yet(self):
+        self.assertEqual(watch_cycle.sessions_dirs(Path("/r/fresh")), [])
+
+
+class SquadAndColorTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self._tmp.name)
+        self._orig = watch_cycle.SQUAD
+
+    def tearDown(self):
+        watch_cycle.SQUAD = self._orig
+        self._tmp.cleanup()
+
+    def test_block_list(self):
+        (self.repo / "config.yaml").write_text(
+            "active_project: x\nsquad:\n  - writer\n  # a comment\n  - 'editor'  # trailing\n\nmodel: m\n")
+        self.assertEqual(watch_cycle.load_squad(self.repo), ["writer", "editor"])
+
+    def test_flow_list(self):
+        (self.repo / "config.yaml").write_text("squad: [writer, \"editor\"]\n")
+        self.assertEqual(watch_cycle.load_squad(self.repo), ["writer", "editor"])
+
+    def test_empty_squad_falls_back_to_agent_files(self):
+        (self.repo / "config.yaml").write_text("squad: []\n")
+        agents = self.repo / "src" / "resources" / "loop-plugin" / "agents"
+        agents.mkdir(parents=True)
+        for name in ("tester", "builder"):
+            (agents / f"{name}.md").write_text("")
+        self.assertEqual(watch_cycle.load_squad(self.repo), ["builder", "tester"])
+
+    def test_colors_follow_squad_order_and_others_are_gray(self):
+        watch_cycle.SQUAD = ["writer", "editor"]
+        self.assertEqual(watch_cycle.color_for("writer"), watch_cycle.ROLE_PALETTE[0])
+        self.assertEqual(watch_cycle.color_for("editor"), watch_cycle.ROLE_PALETTE[1])
+        self.assertEqual(watch_cycle.color_for("general-purpose"), watch_cycle.OTHER_COLOR)
+        self.assertEqual(watch_cycle.color_for(watch_cycle.UNRESOLVED), watch_cycle.OTHER_COLOR)
+        self.assertEqual(watch_cycle.color_for("orchestrator"), watch_cycle.FIXED_COLORS["orchestrator"])
+
+
+class RoleTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.sub = Path(self._tmp.name) / "agent-a1.jsonl"
+        self.meta = Path(self._tmp.name) / "agent-a1.meta.json"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_plugin_namespace_is_stripped(self):
+        self.meta.write_text(json.dumps({"agentType": "loop-plugin:qa-engineer"}))
+        self.assertEqual(watch_cycle.role_for(self.sub), "qa-engineer")
+
+    def test_built_in_keeps_its_name(self):
+        self.meta.write_text(json.dumps({"agentType": "general-purpose"}))
+        self.assertEqual(watch_cycle.role_for(self.sub), "general-purpose")
+
+    def test_unresolved_until_meta_is_complete(self):
+        self.assertEqual(watch_cycle.role_for(self.sub), watch_cycle.UNRESOLVED)
+        self.meta.write_text('{"agentType": "loop-plu')  # still being written
+        self.assertEqual(watch_cycle.role_for(self.sub), watch_cycle.UNRESOLVED)
+        self.meta.write_text(json.dumps({"agentType": "loop-plugin:writer"}))
+        self.assertEqual(watch_cycle.role_for(self.sub), "writer")
+
+
+class CycleSessionTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+        watch_cycle._cycle_verdicts.clear()
+
+    def tearDown(self):
+        watch_cycle._cycle_verdicts.clear()
+        self._tmp.cleanup()
+
+    def _session(self, name: str, prompt: str) -> tuple[Path, bytes]:
+        meta = json.dumps({"type": "summary"}) + "\n"
+        user = json.dumps({"type": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
+        return self.dir / name, (meta + user).encode("utf-8")
+
+    def test_cycle_and_interactive_sessions(self):
+        cycle, data = self._session("c.jsonl", "# AgentTeam - Cycle Prompt\n\nשלום")
+        cycle.write_bytes(data)
+        other, data = self._session("i.jsonl", "hello")
+        other.write_bytes(data)
+        self.assertTrue(watch_cycle.is_cycle_session(cycle))
+        self.assertFalse(watch_cycle.is_cycle_session(other))
+        self.assertEqual(watch_cycle.latest_cycle_session([self.dir]), cycle)
+
+    def test_prompt_cut_mid_hebrew_letter_is_decided_later(self):
+        path, data = self._session("c.jsonl", "# AgentTeam - Cycle Prompt\n\nשלום")
+        cut = data.index("ש".encode("utf-8")) + 1
+        path.write_bytes(data[:cut])
+        self.assertFalse(watch_cycle.is_cycle_session(path))
+        self.assertNotIn(path, watch_cycle._cycle_verdicts)  # not cached while undecided
+        path.write_bytes(data)
+        self.assertTrue(watch_cycle.is_cycle_session(path))
+        self.assertIn(path, watch_cycle._cycle_verdicts)
+
+
+class PromptMarkerTest(unittest.TestCase):
+    def test_prompt_starts_with_the_marker(self):
+        first = (REPO_ROOT / "src" / "resources" / "PROMPT.md").read_text(encoding="utf-8").splitlines()[0]
+        self.assertIn(watch_cycle.CYCLE_MARKER, first)
+
+
 class SystemPythonTest(unittest.TestCase):
     """The README runs `python3 watch_cycle.py`; macOS /usr/bin/python3 is 3.9."""
 
