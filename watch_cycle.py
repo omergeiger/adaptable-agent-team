@@ -27,6 +27,7 @@ from __future__ import annotations  # `X | None` annotations on Python 3.9 (macO
 import argparse
 import glob
 import json
+import os
 import re
 import time
 from datetime import datetime
@@ -210,13 +211,34 @@ def format_record(rec: dict, width: int) -> list[str]:
     return out
 
 
-def loop_log_follower() -> "Follower | None":
-    """Follow the newest loop.log from its current end, for cycle start/end lines."""
-    logs = sorted(OUTPUTS_DIR.glob("*/logs/loop.log"), key=lambda p: p.stat().st_mtime, reverse=True)
-    if not logs:
+def active_project(repo: Path) -> str | None:
+    """`active_project` from config.yaml (stdlib only: no YAML parser)."""
+    try:
+        text = (repo / "config.yaml").read_text(encoding="utf-8")
+    except OSError:
         return None
-    fol = Follower(logs[0], "loop")
-    fol.offset = logs[0].stat().st_size
+    m = re.search(r"^active_project:\s*['\"]?([^'\"#\s]+)", text, re.MULTILINE)
+    return m.group(1) if m else None
+
+
+def loop_log_follower(current: "Follower | None") -> "Follower | None":
+    """Follower on the active project's loop.log, from its current end.
+
+    Called every poll: keeps `current` while active_project is unchanged, and
+    switches when /adapt points config.yaml at another project. The file need
+    not exist yet; read_lines returns nothing until loop.py creates it.
+    """
+    project = active_project(REPO_ROOT)
+    if project is None:
+        return current
+    path = OUTPUTS_DIR / project / "logs" / "loop.log"
+    if current is not None and current.path == path:
+        return current
+    fol = Follower(path, "loop")
+    try:
+        fol.offset = path.stat().st_size
+    except OSError:
+        fol.offset = 0  # not created yet: show it from its first line
     return fol
 
 
@@ -234,6 +256,7 @@ class Follower:
         self.label = label
         self.offset = 0  # bytes
         self.buffer = b""
+        self.inode: int | None = None  # the file we are reading; changes when loop.py rotates loop.log
 
     def read_lines(self) -> list[str]:
         """Complete lines appended since the last read.
@@ -241,9 +264,17 @@ class Follower:
         Reads bytes and decodes only whole lines: a poll can land while the
         writer is mid-line, and possibly mid-character (Hebrew is 2 bytes per
         letter), which would make a text-mode read raise UnicodeDecodeError.
+
+        If the path now names a different file (rotated) or a shorter one
+        (truncated), reading starts again from its beginning.
         """
         try:
             with self.path.open("rb") as f:
+                st = os.fstat(f.fileno())
+                if (self.inode is not None and st.st_ino != self.inode) or st.st_size < self.offset:
+                    self.offset = 0
+                    self.buffer = b""
+                self.inode = st.st_ino
                 f.seek(self.offset)
                 chunk = f.read()
                 self.offset += len(chunk)
@@ -302,7 +333,7 @@ def main() -> None:
     session = None
     waiting_shown = False
     followers: dict[Path, Follower] = {}
-    loop_fol = loop_log_follower()
+    loop_fol = loop_log_follower(None)
     print(f"{DIM}Watching {REPO_ROOT} (transcripts: {CLAUDE_PROJECTS / encode_path(REPO_ROOT)}*; Ctrl-C to quit){RESET}", flush=True)
 
     def sub_agents(sess: Path) -> list[Path]:
@@ -327,8 +358,7 @@ def main() -> None:
                 emit(backlog)
                 print(f"{DIM}--- live ---{RESET}", flush=True)
 
-            if loop_fol is None:  # no loop.log yet (first run): look again
-                loop_fol = loop_log_follower()
+            loop_fol = loop_log_follower(loop_fol)
             events += loop_log_events(loop_fol)
             if session:
                 for sub in sub_agents(session):
